@@ -7,6 +7,7 @@ import sys
 import time
 import traceback
 from mutagen import File as MutagenFile
+from mutagen.aiff import AIFF
 from mutagen.id3 import ID3
 from mutagen.wave import WAVE
 import requests
@@ -88,11 +89,12 @@ def extract_id3_frame_text(id3_obj, frame_ids):
 def read_audio_tags(file_path):
   """
   读取音频文件的 artist、title、album 标签。
-  针对 WAV 及内嵌 ID3 的文件，同时检查 easy=True 与底层 ID3 帧，避免漏读。
+  针对 WAV 及 AIFF (.aif / .aiff) 内嵌 ID3 的文件，同时检查 easy=True 与底层 ID3 帧，避免漏读。
   """
   artist = None
   title = None
   album = None
+  ext = file_path.suffix.lower()
 
   try:
     audio = MutagenFile(file_path, easy=True)
@@ -103,13 +105,17 @@ def read_audio_tags(file_path):
   except Exception as e:
     print(f"    [警告] easy 模式读取标签异常 ({file_path.name}): {e}")
 
-  if not (artist and title and album) or file_path.suffix.lower() == ".wav":
+  if not (artist and title and album) or ext in {".wav", ".aif", ".aiff"}:
     id3_tags = None
     try:
-      if file_path.suffix.lower() == ".wav":
+      if ext == ".wav":
         wav_obj = WAVE(file_path)
         if isinstance(wav_obj.tags, ID3):
           id3_tags = wav_obj.tags
+      elif ext in {".aif", ".aiff"}:
+        aiff_obj = AIFF(file_path)
+        if isinstance(aiff_obj.tags, ID3):
+          id3_tags = aiff_obj.tags
     except Exception:
       pass
 
@@ -133,7 +139,8 @@ def read_audio_tags(file_path):
 def clean_version_tags(text):
   """
   移除指定版本/混音无关字样：
-  - 若为 "Extended Remix"，仅清洗 "Extended" 一词，保留 "Remix"
+  - "Extended Mix"（含 "(Extended Mix)" / "[Extended Mix]"）会被完整清洗
+  - 若为 "Extended Remix"、"Extended * Remix"、"Extended * Mix"，仅清洗 "Extended" 一词
   - 清洗 Extended / Radio / Instrumental / Mix Cut / Mixed 及常见无关词
   - 不清洗 Club Mix / VIP Mix / Remix / Edit
   """
@@ -142,24 +149,36 @@ def clean_version_tags(text):
 
   cleaned = text
 
-  # 1. 先处理 "Extended Remix"：只去掉 Extended，保留 Remix
+  # 1. 先完整清洗括号包裹的 "Extended Mix"（避免残留 "( Mix)"）
   cleaned = re.sub(
-      r"\bextended(?=\s+remix\b)", "", cleaned, flags=re.IGNORECASE
+      r"[\(\[\{]\s*extended\s+mix\s*[\)\]\}]",
+      " ",
+      cleaned,
+      flags=re.IGNORECASE,
   )
 
-  # 2. 处理括号/方括号内包含目标清洗词的片段（避开 Club Mix / VIP Mix / Remix / Edit）
+  # 2. 处理 "Extended * Remix" / "Extended * Mix"（有中间词时只去掉 "Extended"）
+  cleaned = re.sub(
+      r"\bextended(?=\s+[^\(\)\[\]\{\}\s]+(?:\s+[^\(\)\[\]\{\}\s]+)*\s+(?:remix|mix)\b)",
+      "",
+      cleaned,
+      flags=re.IGNORECASE,
+  )
+
+  # 3. 处理括号/方括号内包含目标清洗词的片段（避开 Club Mix / VIP Mix / Remix / Edit）
   paren_patterns = [
       r"[\(\[\{][^)\]\}]*\b(?:extended(?:\s+(?!remix\b)(?:mix|version|cut))?|radio(?:\s+(?:edit|version|cut))?|instrumental(?:\s+(?:mix|version))?|mix\s+cut|mixed|remaster(?:ed)?(?:\s+\d{4})?|acoustic|live|explicit|clean)\b[^)\]\}]*[\)\]\}]",
   ]
   for pat in paren_patterns:
     cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
 
-  # 3. 处理裸露的目标词组（保留 Extended Remix 中的 Remix 以及 Club Mix / VIP Mix / Remix / Edit）
+  # 4. 处理裸露的目标词组：完整清洗 "Extended Mix" 等，保留 "Extended Remix" 中的 Remix
   phrase_patterns = [
       r"\bextended\s+mix\b",
       r"\bextended\s+version\b",
       r"\bextended\s+cut\b",
-      r"\bextended\b(?!\s+remix\b)",
+      r"\bextended\b(?=\s+remix\b)",
+      r"\bextended\b(?!\s+[^\(\)\[\]\{\}\s]+(?:\s+[^\(\)\[\]\{\}\s]+)*\s+(?:remix|mix)\b)",
       r"\bradio\s+edit\b",
       r"\bradio\s+version\b",
       r"\bradio\s+cut\b",
@@ -501,9 +520,10 @@ def run_123_pass(
     tried_queries,
     collected_candidates,
     collected_scores,
+    use_bendodson=False,
 ):
   """
-  执行一轮 1->2->3 阶段匹配；
+  执行一轮 1->2->3 阶段匹配（支持 iTunes 接口或 Ben Dodson 接口）；
   记录所有搜索结果及每次评分，返回 best_candidate_or_None
   """
 
@@ -511,6 +531,27 @@ def run_123_pass(
     if not val:
       return None
     return clean_version_tags(val) if ignore_version_words else val
+
+  def query_candidates(query_text, stage_tag, exp_artist, exp_title, exp_album):
+    if use_bendodson:
+      cands = search_bendodson_candidates(
+          query_text,
+          session,
+          stage_name=stage_tag,
+          expected_artist=exp_artist,
+          expected_title=exp_title,
+          expected_album=exp_album,
+      )
+      best_c = max(cands, key=lambda c: c["score"]) if cands else None
+      return best_c, cands
+    return search_apple_music_candidates(
+        query_text,
+        session,
+        stage_name=stage_tag,
+        expected_artist=exp_artist,
+        expected_title=exp_title,
+        expected_album=exp_album,
+    )
 
   p_fn_artist = prep_text(fn_artist)
   p_fn_title = prep_text(fn_title)
@@ -534,13 +575,8 @@ def run_123_pass(
     if q1.lower() not in tried_queries:
       tried_queries.add(q1.lower())
       print(f"  -> [{stage_tag}] 艺人='{p_fn_artist}', 标题='{p_fn_title}'")
-      best_c, cands = search_apple_music_candidates(
-          q1,
-          session,
-          stage_name=stage_tag,
-          expected_artist=p_fn_artist,
-          expected_title=p_fn_title,
-          expected_album=p_tag_album,
+      best_c, cands = query_candidates(
+          q1, stage_tag, p_fn_artist, p_fn_title, p_tag_album
       )
       collected_candidates.extend(cands)
       for c in cands:
@@ -567,13 +603,8 @@ def run_123_pass(
     if q2.lower() not in tried_queries:
       tried_queries.add(q2.lower())
       print(f"  -> [{stage_tag}] 艺人='{p_tag_artist}', 标题='{p_tag_title}'")
-      best_c, cands = search_apple_music_candidates(
-          q2,
-          session,
-          stage_name=stage_tag,
-          expected_artist=p_tag_artist,
-          expected_title=p_tag_title,
-          expected_album=p_tag_album,
+      best_c, cands = query_candidates(
+          q2, stage_tag, p_tag_artist, p_tag_title, p_tag_album
       )
       collected_candidates.extend(cands)
       for c in cands:
@@ -608,13 +639,8 @@ def run_123_pass(
             f"  -> [{stage_tag}] 艺人='{eff_artist}' (来源:{artist_src}),"
             f" 专辑='{p_tag_album}'"
         )
-        best_c, cands = search_apple_music_candidates(
-            q3,
-            session,
-            stage_name=stage_tag,
-            expected_artist=eff_artist,
-            expected_title=(p_tag_title or p_fn_title),
-            expected_album=p_tag_album,
+        best_c, cands = query_candidates(
+            q3, stage_tag, eff_artist, (p_tag_title or p_fn_title), p_tag_album
         )
         collected_candidates.extend(cands)
         for c in cands:
@@ -635,6 +661,115 @@ def run_123_pass(
     print(f"  -> [跳过 {pass_label}-3 艺人+专辑] 音频标签中无专辑名。")
 
   return best_overall
+
+
+def run_stages_1_to_5_pass(
+    prefix_label,
+    fn_artist,
+    fn_title,
+    tag_artist,
+    tag_title,
+    tag_album,
+    ignore_version_words,
+    session,
+    tried_queries,
+    collected_candidates,
+    collected_scores,
+    use_bendodson=False,
+):
+  """按第 1~5 阶段逻辑执行一轮检索，返回 best_candidate_or_None"""
+  best_candidate = None
+
+  def update_best(cand):
+    nonlocal best_candidate
+    if cand is None:
+      return
+    if best_candidate is None or cand["score"] > best_candidate["score"]:
+      best_candidate = cand
+
+  c_123 = run_123_pass(
+      pass_label=f"{prefix_label}基础",
+      fn_artist=fn_artist,
+      fn_title=fn_title,
+      tag_artist=tag_artist,
+      tag_title=tag_title,
+      tag_album=tag_album,
+      ignore_version_words=ignore_version_words,
+      session=session,
+      tried_queries=tried_queries,
+      collected_candidates=collected_candidates,
+      collected_scores=collected_scores,
+      use_bendodson=use_bendodson,
+  )
+  update_best(c_123)
+
+  source_artist = tag_artist if tag_artist else fn_artist
+  cleaned_multi_artist, artist_list = split_multi_artists(source_artist)
+  has_multi_artist_sep = len(artist_list) > 1
+
+  # 第 4 阶段：清洗多艺人分隔符后，再按 1/2/3 阶段匹配
+  if not best_candidate or best_candidate["score"] < 85:
+    if has_multi_artist_sep and cleaned_multi_artist:
+      p4_fn_artist = (
+          cleaned_multi_artist if (fn_artist and not tag_artist) else fn_artist
+      )
+      p4_tag_artist = cleaned_multi_artist if tag_artist else None
+      print(
+          f"  -> [{prefix_label}第4阶段 - 清洗多艺人分隔符] 艺人列表:"
+          f" {artist_list} -> '{cleaned_multi_artist}'"
+      )
+      c_4 = run_123_pass(
+          pass_label=f"{prefix_label}第4阶段",
+          fn_artist=p4_fn_artist,
+          fn_title=fn_title,
+          tag_artist=p4_tag_artist,
+          tag_title=tag_title,
+          tag_album=tag_album,
+          ignore_version_words=ignore_version_words,
+          session=session,
+          tried_queries=tried_queries,
+          collected_candidates=collected_candidates,
+          collected_scores=collected_scores,
+          use_bendodson=use_bendodson,
+      )
+      update_best(c_4)
+    else:
+      print(f"  -> [跳过{prefix_label}第4阶段] 未检测到多位艺人分隔特征。")
+
+  # 第 5 阶段：仅在第 4 阶段检测到多位艺人分隔特征且仍未命中高分时执行
+  if not best_candidate or best_candidate["score"] < 85:
+    if has_multi_artist_sep and artist_list[0]:
+      first_artist = artist_list[0]
+      p5_fn_artist = (
+          first_artist if (fn_artist and not tag_artist) else fn_artist
+      )
+      p5_tag_artist = first_artist if tag_artist else None
+      print(
+          f"  -> [{prefix_label}第5阶段 - 仅保留首位艺人] 首位艺人:"
+          f" '{first_artist}'"
+      )
+      c_5 = run_123_pass(
+          pass_label=f"{prefix_label}第5阶段",
+          fn_artist=p5_fn_artist,
+          fn_title=fn_title,
+          tag_artist=p5_tag_artist,
+          tag_title=tag_title,
+          tag_album=tag_album,
+          ignore_version_words=ignore_version_words,
+          session=session,
+          tried_queries=tried_queries,
+          collected_candidates=collected_candidates,
+          collected_scores=collected_scores,
+          use_bendodson=use_bendodson,
+      )
+      update_best(c_5)
+    else:
+      print(
+          f"  -> [跳过{prefix_label}第5阶段]"
+          " 第4阶段未检测到多位艺人分隔特征，无需执行。"
+      )
+
+  return best_candidate
 
 
 def deduplicate_candidates(candidates, limit=10):
@@ -707,34 +842,56 @@ def prompt_select_from_candidates(dedup_list, stage_title, allow_retry=False):
       )
 
 
-def run_stage_6_selection(record, thumb_dir, hq_dir, session):
-  """第 6 阶段：仅对最低评分 <= 阈值的歌曲执行，去重后最多显示 10 条，按 0-9 选择并覆盖封面"""
+def run_stage_6_bendodson_1_to_5(
+    record, ignore_version_words, thumb_dir, hq_dir, session
+):
+  """
+  第 6 阶段：使用 Ben Dodson 接口执行第 1~5 阶段匹配（无需询问 Y/N）；
+  命中候选后下载/覆盖封面。
+  """
   file_path = record["file_path"]
   stem_name = file_path.stem
   print("\n----------------------------------------")
   print(
-      f"[第6阶段 - 低准确度人工选择] 文件: {file_path.name}"
-      f" (最低匹配评分: {record['score']}/100)"
+      "[第6阶段 - Ben Dodson 执行第1~5阶段匹配] 文件:"
+      f" {file_path.name} (前5阶段最低评分: {record['score']}/100)"
   )
 
-  dedup_list = deduplicate_candidates(record["candidates"], limit=10)
-  action, selected = prompt_select_from_candidates(
-      dedup_list, "第6阶段候选", allow_retry=False
+  stage6_tried = set()
+  stage6_scores = []
+  best_c = run_stages_1_to_5_pass(
+      prefix_label="第6阶段-",
+      fn_artist=record["fn_artist"],
+      fn_title=record["fn_title"],
+      tag_artist=record["tag_artist"],
+      tag_title=record["tag_title"],
+      tag_album=record["tag_album"],
+      ignore_version_words=ignore_version_words,
+      session=session,
+      tried_queries=stage6_tried,
+      collected_candidates=record["candidates"],
+      collected_scores=stage6_scores,
+      use_bendodson=True,
   )
-  if action != "select" or not selected:
+
+  if not best_c:
+    print("  => [第6阶段未命中] Ben Dodson 第1~5阶段检索无可用结果。")
     return False
 
   print(
-      f"  -> [已选择] {selected['artist']} - {selected['title']}"
-      f" [{selected['album']}]"
+      f"  -> [第6阶段最佳匹配] {best_c['artist']} - {best_c['title']}"
+      f" [{best_c['album']}] (评分: {best_c['score']}/100)"
   )
   ok_1280, ok_9999 = download_both_covers(
-      selected["base_url"], stem_name, thumb_dir, hq_dir, session, overwrite=True
+      best_c["base_url"], stem_name, thumb_dir, hq_dir, session, overwrite=True
   )
   if ok_1280 or ok_9999:
-    print("  => [第6阶段完成] 已更新并覆盖同名封面。")
+    record["best_candidate"] = best_c
+    record["score"] = min(stage6_scores) if stage6_scores else best_c["score"]
+    print("  => [第6阶段完成] 已下载并覆盖同名封面。")
     return True
-  print("  => [第6阶段失败] 选中结果的封面下载均失败。")
+
+  print("  => [第6阶段失败] 匹配结果的封面下载均失败。")
   return False
 
 
@@ -845,7 +1002,8 @@ def main():
   print("\n[步骤 2/6] 配置关键词清洗选项...")
   ignore_version_words = prompt_yes_no(
       "是否忽略 'Extended'、'Radio'、'Instrumental'、'Mix Cut'、'Mixed'"
-      " 等相关无关字样后再匹配（注：'Extended Remix' 仅清洗 'Extended'）？(Y/N): "
+      " 等相关无关字样后再匹配（注：'Extended Mix' 会被清洗；'Extended"
+      " Remix' / 'Extended * Remix' / 'Extended * Mix' 仅清洗 'Extended'）？(Y/N): "
   )
   print(
       "[状态] 关键词清洗开关:"
@@ -932,14 +1090,6 @@ def main():
     tried_queries = set()
     collected_candidates = []
     collected_scores = []
-    best_candidate = None
-
-    def update_best(cand):
-      nonlocal best_candidate
-      if cand is None:
-        return
-      if best_candidate is None or cand["score"] > best_candidate["score"]:
-        best_candidate = cand
 
     tag_artist, tag_title, tag_album = read_audio_tags(file_path)
     fn_artist, fn_title = parse_from_filename(stem_name)
@@ -948,9 +1098,8 @@ def main():
         f" 标签歌名='{tag_title or '无'}', 标签专辑='{tag_album or '无'}'"
     )
 
-    # 第 1~3 阶段：基础匹配
-    c_123 = run_123_pass(
-        pass_label="基础",
+    best_candidate = run_stages_1_to_5_pass(
+        prefix_label="",
         fn_artist=fn_artist,
         fn_title=fn_title,
         tag_artist=tag_artist,
@@ -961,69 +1110,8 @@ def main():
         tried_queries=tried_queries,
         collected_candidates=collected_candidates,
         collected_scores=collected_scores,
+        use_bendodson=False,
     )
-    update_best(c_123)
-
-    # 准备第 4、第 5 阶段所需的多艺人拆分结果
-    source_artist = tag_artist if tag_artist else fn_artist
-    cleaned_multi_artist, artist_list = split_multi_artists(source_artist)
-    has_multi_artist_sep = len(artist_list) > 1
-
-    # 第 4 阶段：清洗多艺人分隔符后，再按 1/2/3 阶段匹配
-    if not best_candidate or best_candidate["score"] < 85:
-      if has_multi_artist_sep and cleaned_multi_artist:
-        p4_fn_artist = (
-            cleaned_multi_artist
-            if (fn_artist and not tag_artist)
-            else fn_artist
-        )
-        p4_tag_artist = cleaned_multi_artist if tag_artist else None
-        print(
-            "  -> [第4阶段 - 清洗多艺人分隔符] 艺人列表:"
-            f" {artist_list} -> '{cleaned_multi_artist}'"
-        )
-        c_4 = run_123_pass(
-            pass_label="第4阶段",
-            fn_artist=p4_fn_artist,
-            fn_title=fn_title,
-            tag_artist=p4_tag_artist,
-            tag_title=tag_title,
-            tag_album=tag_album,
-            ignore_version_words=ignore_version_words,
-            session=session,
-            tried_queries=tried_queries,
-            collected_candidates=collected_candidates,
-            collected_scores=collected_scores,
-        )
-        update_best(c_4)
-      else:
-        print("  -> [跳过第4阶段] 未检测到多位艺人分隔特征。")
-
-    # 第 5 阶段：仅在第 4 阶段检测到多位艺人分隔特征且仍未命中高分时执行
-    if not best_candidate or best_candidate["score"] < 85:
-      if has_multi_artist_sep and artist_list[0]:
-        first_artist = artist_list[0]
-        p5_fn_artist = (
-            first_artist if (fn_artist and not tag_artist) else fn_artist
-        )
-        p5_tag_artist = first_artist if tag_artist else None
-        print(f"  -> [第5阶段 - 仅保留首位艺人] 首位艺人: '{first_artist}'")
-        c_5 = run_123_pass(
-            pass_label="第5阶段",
-            fn_artist=p5_fn_artist,
-            fn_title=fn_title,
-            tag_artist=p5_tag_artist,
-            tag_title=tag_title,
-            tag_album=tag_album,
-            ignore_version_words=ignore_version_words,
-            session=session,
-            tried_queries=tried_queries,
-            collected_candidates=collected_candidates,
-            collected_scores=collected_scores,
-        )
-        update_best(c_5)
-      else:
-        print("  -> [跳过第5阶段] 第4阶段未检测到多位艺人分隔特征，无需执行。")
 
     # 若此前有多次匹配准确度评分，取最低评分
     lowest_score = min(collected_scores) if collected_scores else 0
@@ -1056,9 +1144,13 @@ def main():
 
     song_records.append({
         "file_path": file_path,
+        "fn_artist": fn_artist,
+        "fn_title": fn_title,
+        "tag_artist": tag_artist,
+        "tag_title": tag_title,
+        "tag_album": tag_album,
         "eff_artist": tag_artist or fn_artist,
         "eff_title": tag_title or fn_title,
-        "tag_album": tag_album,
         "best_candidate": best_candidate,
         "candidates": collected_candidates,
         "score": lowest_score,
@@ -1068,57 +1160,57 @@ def main():
 
     time.sleep(0.3)
 
-  # 6. 第 6 阶段：询问是否运行，并提醒打开输出封面的文件夹检查下载结果
+  # 6. 第 6 阶段：使用 Ben Dodson 接口执行第 1~5 阶段匹配（无需询问 Y/N）
   low_score_records = [
       r for r in song_records if r["score"] <= low_score_threshold
   ]
   print("\n========================================")
   print(
       f"[步骤 6/6 - 第6阶段] 最低评分 <= {low_score_threshold} 的歌曲共"
-      f" {len(low_score_records)} 首。"
-  )
-  print(
-      "  [提醒] 建议先打开输出封面的文件夹检查当前下载结果："
-      f"\n         标准封面目录: {thumb_dir}"
-      f"\n         超清封面目录: {hq_dir}"
+      f" {len(low_score_records)} 首，直接调用 Ben Dodson 接口执行第1~5阶段匹配。"
   )
 
-  if low_score_records:
-    run_stage_6 = prompt_yes_no("是否运行匹配第 6 阶段？(Y/N): ")
-    if run_stage_6:
-      for rec in low_score_records:
-        stage6_ok = run_stage_6_selection(rec, thumb_dir, hq_dir, session)
-        if stage6_ok:
-          rec["download_ok"] = True
-          rec["fail_reason"] = None
-        elif not rec["download_ok"] and not rec["fail_reason"]:
-          rec["fail_reason"] = "第6阶段跳过或下载失败"
-    else:
-      print("[状态] 已跳过第 6 阶段。")
-  else:
-    print("[状态] 没有最低评分 <= 阈值的歌曲，无需执行第 6 阶段。")
+  for rec in low_score_records:
+    stage6_ok = run_stage_6_bendodson_1_to_5(
+        rec, ignore_version_words, thumb_dir, hq_dir, session
+    )
+    if stage6_ok:
+      rec["download_ok"] = True
+      rec["fail_reason"] = None
+    elif not rec["download_ok"] and not rec["fail_reason"]:
+      rec["fail_reason"] = "第6阶段未匹配到封面或下载失败"
 
-  # 7. 第 7 阶段：进行前询问 Y/N，使用 Ben Dodson 接口检索
+  # 7. 第 7 阶段：开始前先告知匹配成功与待处理数量；全部成功则跳过
+  matched_count = sum(1 for r in song_records if r["download_ok"])
+  stage7_targets = [r for r in song_records if not r["download_ok"]]
   print("\n========================================")
   print("[第7阶段 - Ben Dodson Apple Music 接口检索]")
-  run_stage_7 = prompt_yes_no(
-      "是否进行第 7 阶段（使用 Ben Dodson 接口手动填写关键词搜索并覆盖封面）？(Y/N): "
+  print(
+      f"[状态] 当前共 {total_files} 首歌曲：已有 {matched_count} 首匹配成功，"
+      f"仍有 {len(stage7_targets)} 首未匹配成功。"
   )
-  if run_stage_7:
-    stage7_targets = [r for r in song_records if not r["download_ok"]]
-    print(
-        f"[状态] 已开启第 7 阶段，当前仍有 {len(stage7_targets)}"
-        " 首未成功获取封面的歌曲可逐一处理。"
-    )
-    for rec in stage7_targets:
-      stage7_ok = run_stage_7_bendodson(rec, thumb_dir, hq_dir, session)
-      if stage7_ok:
-        rec["download_ok"] = True
-        rec["fail_reason"] = None
-      elif not rec["download_ok"]:
-        rec["fail_reason"] = "第7阶段跳过或未获取到封面"
+
+  if not stage7_targets:
+    print("[状态] 所有歌曲均已成功获取封面，自动跳过第 7 阶段。")
   else:
-    print("[状态] 已跳过第 7 阶段。")
+    print(
+        "  [提醒] 建议先打开输出封面的文件夹检查当前下载结果："
+        f"\n         标准封面目录: {thumb_dir}"
+        f"\n         超清封面目录: {hq_dir}"
+    )
+    run_stage_7 = prompt_yes_no(
+        "是否进行第 7 阶段（使用 Ben Dodson 接口手动填写关键词搜索并覆盖封面）？(Y/N): "
+    )
+    if run_stage_7:
+      for rec in stage7_targets:
+        stage7_ok = run_stage_7_bendodson(rec, thumb_dir, hq_dir, session)
+        if stage7_ok:
+          rec["download_ok"] = True
+          rec["fail_reason"] = None
+        elif not rec["download_ok"]:
+          rec["fail_reason"] = "第7阶段跳过或未获取到封面"
+    else:
+      print("[状态] 已跳过第 7 阶段。")
 
   # 汇总统计与导出失败清单
   success_count = 0
