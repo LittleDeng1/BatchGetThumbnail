@@ -16,6 +16,6 @@ Steps:
 ###### Method 3: ID3 tag (Artist - Album) (Skip to filename for artist if no tag, skip to next method if no album tag)
 ###### Method 4: Redo method 1-3, but split characters between mutiple artists
 ###### Method 5: Redo method 4, but search with first artist only (Skip if only 1 artist)
-6. Manual search with custom search query (Y/N)
+###### Method 6: Redo method 1-5, but using Ben Dodson's API
 7. Manual search with custom search query, using Ben Dodson's API (Y/N)
 8. Done! And output a list for failed / skipped tracks
